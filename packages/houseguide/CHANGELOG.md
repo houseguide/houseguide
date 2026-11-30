@@ -1,5 +1,12 @@
 # houseguide
 
+## 0.3.1
+
+### Patch Changes
+
+- Updated dependencies [[`520ee05`](https://github.com/houseguide/houseguide/commit/520ee05504b30e7a00857c8ab465627b8a5b84fa)]:
+  - @houseguide/cli@0.3.1
+
 ## 0.3.0
 
 ### Patch Changes
