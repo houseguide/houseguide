@@ -1,13 +1,17 @@
 #!/usr/bin/env node
 
+import { basename } from 'node:path';
 import process from 'node:process';
 import { createInterface } from 'node:readline';
+
+import { isCancel, select } from '@clack/prompts';
+import { chalkStderr as color } from 'chalk';
 
 import { version } from '../package.json';
 import { runClaude } from './agents/claude.ts';
 import { runCodex } from './agents/codex.ts';
 import { runCommandCode } from './agents/command-code.ts';
-import { selectAgent } from './agents/select.ts';
+import { type AgentChoice, type AgentName, selectAgent } from './agents/select.ts';
 import { deliverDraft } from './deliver.ts';
 import { help } from './help.ts';
 import { parseOptions } from './options.ts';
@@ -27,6 +31,19 @@ function askTerminal(message: string): Promise<string> {
   });
 }
 
+async function chooseAgent(choices: AgentChoice[]): Promise<AgentName> {
+  const choice = await select({
+    message: 'Choose an agent',
+    options: choices.map(({ value, label }) => ({ value, label, hint: value })),
+    input: process.stdin,
+    output: process.stderr
+  });
+  if (isCancel(choice)) {
+    throw new Error('Agent selection canceled.');
+  }
+  return choice;
+}
+
 try {
   const options = parseOptions(process.argv.slice(2));
   if (options.help) {
@@ -39,12 +56,13 @@ try {
     const destination = resolveDestination(projectRoot, invocationDirectory, options.output);
     const previous = readDestination(destination);
     const ask = process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY ? askTerminal : undefined;
-    const { provider, model, effort } = await selectAgent(options, ask);
+    const { agent, model, effort } = await selectAgent(options, ask && chooseAgent);
     const prompt = buildGenerationPrompt(projectRoot, options.prompt);
-    const runAgent = { codex: runCodex, claude: runClaude, cmd: runCommandCode }[provider];
+    const runAgent = { codex: runCodex, claude: runClaude, cmd: runCommandCode }[agent];
     const spinner = createSpinner(process.stderr);
+    const runner = model === undefined ? agent : `${agent}/${model}`;
     spinner.start(
-      `Drafting ${model === undefined ? provider : `${provider}/${model}`}${effort === undefined ? '' : ` (${effort} effort)`}`
+      `Drafting ${color.bold(basename(destination))} with ${color.cyan(runner)}${effort === undefined ? '' : color.dim(` (${effort} effort)`)}`
     );
     let draft: Awaited<ReturnType<typeof runAgent>>;
     try {

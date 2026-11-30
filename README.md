@@ -144,7 +144,7 @@ The monorepo uses Bun for development and builds. The CLI targets Node.js and Bu
 - [x] Claude Code
 - [x] Codex
 - [x] Command Code
-- [ ] PRs welcome for more providers
+- [ ] PRs welcome for more agents
 
 ## License
 

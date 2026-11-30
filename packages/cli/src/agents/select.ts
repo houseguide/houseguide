@@ -13,8 +13,13 @@ const agents = {
   },
   cmd: { name: 'Command Code', executable: 'command-code', labs: undefined, install: 'https://commandcode.ai/docs' }
 } as const satisfies Record<string, { name: string; executable: string; labs?: readonly string[]; install: string }>;
-export type Provider = keyof typeof agents;
-const providers = Object.keys(agents) as Provider[];
+export type AgentName = keyof typeof agents;
+const agentNames = Object.keys(agents) as AgentName[];
+
+export interface AgentChoice {
+  value: AgentName;
+  label: string;
+}
 
 export interface AgentRequest {
   agent?: string;
@@ -22,28 +27,28 @@ export interface AgentRequest {
   effort?: string;
 }
 export interface AgentSelection {
-  provider: Provider;
+  agent: AgentName;
   model?: string;
   effort?: string;
 }
 
-function isProvider(value: string): value is Provider {
-  return (providers as string[]).includes(value);
+function isAgentName(value: string): value is AgentName {
+  return (agentNames as string[]).includes(value);
 }
 
-function runs(provider: Provider, lab: string | undefined): boolean {
-  const labs: readonly string[] | undefined = agents[provider].labs;
+function runs(agent: AgentName, lab: string | undefined): boolean {
+  const labs: readonly string[] | undefined = agents[agent].labs;
   return lab === undefined || labs === undefined || labs.includes(lab);
 }
 
 export async function selectAgent(
   { agent: requested, model, effort }: AgentRequest,
-  ask?: (message: string) => Promise<string>
+  choose?: (choices: AgentChoice[]) => Promise<AgentName>
 ): Promise<AgentSelection> {
-  if (requested !== undefined && !isProvider(requested)) {
-    throw new Error(`Use --agent with ${providers.join(', ')}.`);
+  if (requested !== undefined && !isAgentName(requested)) {
+    throw new Error(`Use --agent with ${agentNames.join(', ')}.`);
   }
-  let agent: Provider | undefined = requested;
+  let agent: AgentName | undefined = requested;
   if (model !== undefined && !model.trim()) {
     throw new Error('Use --model with <lab/model>, such as openai/<model>, or a model name.');
   }
@@ -51,8 +56,8 @@ export async function selectAgent(
   // A harness name in front of the model is the shorthand for --agent.
   let lab: string | undefined;
   let slash = model?.indexOf('/') ?? -1;
-  if (model !== undefined && slash > 0 && isProvider(model.slice(0, slash))) {
-    const named: Provider = model.slice(0, slash) as Provider;
+  if (model !== undefined && slash > 0 && isAgentName(model.slice(0, slash))) {
+    const named: AgentName = model.slice(0, slash) as AgentName;
     if (agent !== undefined && agent !== named) {
       throw new Error(`--model names ${named} but --agent names ${agent}.`);
     }
@@ -67,14 +72,14 @@ export async function selectAgent(
     lab = model.slice(0, slash);
   }
 
-  let provider: Provider;
+  let selected: AgentName;
   if (agent !== undefined) {
-    provider = agent;
-    if (!runs(provider, lab)) {
-      throw new Error(`${agents[provider].name} does not run ${lab} models.`);
+    selected = agent;
+    if (!runs(selected, lab)) {
+      throw new Error(`${agents[selected].name} does not run ${lab} models.`);
     }
   } else {
-    const candidates = providers.filter((name) => runs(name, lab));
+    const candidates = agentNames.filter((name) => runs(name, lab));
     const available = candidates.filter(
       (name) => spawnSync(agents[name].executable, ['--version'], { stdio: 'ignore', timeout: 3000 }).status === 0
     );
@@ -83,29 +88,26 @@ export async function selectAgent(
       const install = candidates.map((name) => `${agents[name].name} (${agents[name].install})`).join(', ');
       throw new Error(lab === undefined ? `Install ${install}.` : `To run ${lab} models, install ${install}.`);
     }
-    provider = first;
+    selected = first;
     if (available.length > 1) {
-      if (!ask) {
+      if (!choose) {
         throw new Error(`Multiple agents can run this model. Specify --agent with ${available.join(', ')}.`);
       }
-      const choices = available.map((name, index) => `${index + 1} for ${agents[name].name}`).join(', ');
-      const answer = (await ask(`Choose an agent (${choices}): `)).trim();
-      const chosen = /^[1-9]$/.test(answer) ? available[Number(answer) - 1] : undefined;
-      if (!chosen) {
-        throw new Error(`Select ${choices}.`);
+      selected = await choose(available.map((name) => ({ value: name, label: agents[name].name })));
+      if (!available.includes(selected)) {
+        throw new Error(`Specify --agent with ${available.join(', ')}.`);
       }
-      provider = chosen;
     }
   }
 
   // Codex and Claude Code take the bare model name; Command Code takes lab/model.
-  if (model !== undefined && lab !== undefined && agents[provider].labs !== undefined) {
+  if (model !== undefined && lab !== undefined && agents[selected].labs !== undefined) {
     model = model.slice(slash + 1);
   }
-  if (model === undefined && provider === 'codex') {
+  if (model === undefined && selected === 'codex') {
     model = await readCodexModel();
   }
-  return { provider, model, effort };
+  return { agent: selected, model, effort };
 }
 
 function readCodexModel(): Promise<string | undefined> {
