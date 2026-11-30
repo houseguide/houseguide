@@ -1,5 +1,11 @@
 # @houseguide/cli
 
+## 0.3.1
+
+### Patch Changes
+
+- [`520ee05`](https://github.com/houseguide/houseguide/commit/520ee05504b30e7a00857c8ab465627b8a5b84fa) Thanks [@gokaygurcan](https://github.com/gokaygurcan)! - Choose between installed agents with an arrow-key menu, and show the destination, agent, and model while drafting, such as `Drafting AGENTS.md with codex/<model>`.
+
 ## 0.3.0
 
 ### Minor Changes
