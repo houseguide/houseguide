@@ -1,93 +1,137 @@
-import { posix } from 'node:path';
+import { createHash } from 'node:crypto';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 import type { Repository } from './discover.ts';
-import { GitHubError, type GitHubRequest } from './github.ts';
+import { writeState } from './state.ts';
 
-interface TreeEntry {
-  path: string;
-  type: 'tree' | 'blob' | 'commit';
-  sha: string;
-}
-
-interface TreeResponse {
-  sha: string;
-  truncated: boolean;
-  tree: TreeEntry[];
-}
+export const sourceFiles = ['AGENTS.md', 'CLAUDE.md'];
+const concurrency = 16;
+const attempts = 4;
 
 export interface RemoteSource {
   repositoryId: number;
   repository: string;
-  treeSha: string;
   path: string;
   blobSha: string;
 }
+
+// Returns the file bytes, or undefined when the repository has no such file.
+export type RawRequest = (repository: Repository, path: string) => Promise<Buffer | undefined>;
 
 export function repositoryPath(name: string): string {
   return `/repos/${name.split('/').map(encodeURIComponent).join('/')}`;
 }
 
-export async function discoverSources(request: GitHubRequest, repositories: Repository[]): Promise<RemoteSource[]> {
-  const sources: RemoteSource[] = [];
-  for (const repository of repositories) {
-    const endpoint = `${repositoryPath(repository.name)}/git/trees/`;
-    let root: TreeResponse;
-    try {
-      root = await request<TreeResponse>(`${endpoint}${encodeURIComponent(repository.defaultBranch)}?recursive=1`);
-    } catch (error) {
-      if (error instanceof GitHubError && (error.status === 404 || error.status === 409)) {
-        continue;
-      }
-      // Some organizations block the refresh token, and some repositories are legally blocked.
-      // Skip what the token cannot read, but never a rate limit, which would drop sources silently.
-      if (error instanceof GitHubError && (error.status === 403 || error.status === 451) && !error.rateLimited) {
-        console.error(`Sources: skipped ${repository.name} (HTTP ${error.status}).`);
-        continue;
-      }
-      throw error;
-    }
-
-    function add(entry: TreeEntry, path: string) {
-      if (entry.type === 'blob' && ['AGENTS.md', 'CLAUDE.md'].includes(posix.basename(path))) {
-        sources.push({
-          repositoryId: repository.id,
-          repository: repository.name,
-          treeSha: root.sha,
-          path,
-          blobSha: entry.sha
-        });
-      }
-    }
-
-    async function visit(sha: string, prefix: string): Promise<void> {
-      const tree = await request<TreeResponse>(`${endpoint}${encodeURIComponent(sha)}`);
-      if (tree.truncated) {
-        throw new Error(`GitHub truncated a nonrecursive tree for ${repository.name}. Retry the refresh.`);
-      }
-      for (const entry of tree.tree) {
-        const path = posix.join(prefix, entry.path);
-        if (entry.type === 'tree') {
-          const subtree = await request<TreeResponse>(`${endpoint}${encodeURIComponent(entry.sha)}?recursive=1`);
-          if (subtree.truncated) {
-            await visit(entry.sha, path);
-          } else {
-            for (const child of subtree.tree) {
-              add(child, posix.join(path, child.path));
-            }
-          }
-        } else {
-          add(entry, path);
+export function rawRequest(): RawRequest {
+  return async (repository, path) => {
+    const segments = [...repository.name.split('/'), repository.defaultBranch, path].map(encodeURIComponent);
+    const url = `https://raw.githubusercontent.com/${segments.join('/')}`;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+        if (response.ok) {
+          return Buffer.from(await response.arrayBuffer());
+        }
+        await response.body?.cancel();
+        if (response.status === 404) {
+          return undefined;
+        }
+        if (response.status !== 429 && response.status < 500) {
+          throw new Error(`GitHub returned HTTP ${response.status} for ${repository.name}/${path}.`);
+        }
+        if (attempt === attempts) {
+          throw new Error(`GitHub kept returning HTTP ${response.status} for ${repository.name}/${path}.`);
+        }
+      } catch (error) {
+        if (attempt === attempts || (error instanceof Error && error.message.startsWith('GitHub returned'))) {
+          throw error;
         }
       }
+      await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** attempt));
     }
+  };
+}
 
-    if (root.truncated) {
-      await visit(root.sha, '');
-    } else {
-      for (const entry of root.tree) {
-        add(entry, entry.path);
+function gitBlobSha(content: Buffer): string {
+  return createHash('sha1').update(`blob ${content.length}\0`).update(content).digest('hex');
+}
+
+export async function discoverSources(
+  request: RawRequest,
+  state: string,
+  repositories: Repository[],
+  { scanId, deadline = Infinity }: { scanId: string; deadline?: number }
+): Promise<{ sources: RemoteSource[]; remaining: number }> {
+  const sources: RemoteSource[] = [];
+  const journal = join(state, 'checks.jsonl');
+  const checks = new Map<string, string | null>();
+  if (existsSync(journal)) {
+    const saved = readFileSync(journal, 'utf8');
+    // An interrupted append may leave an unterminated record.
+    for (const line of saved.slice(0, saved.lastIndexOf('\n') + 1).split('\n')) {
+      if (line) {
+        const [key, blobSha] = JSON.parse(line) as [string, string | null];
+        checks.set(key, blobSha);
       }
     }
   }
-  return sources.sort((a, b) => a.repositoryId - b.repositoryId || a.path.localeCompare(b.path, 'en'));
+
+  const queue: { repository: Repository; path: string; key: string }[] = [];
+  const retained: string[] = [];
+  for (const repository of repositories) {
+    for (const path of sourceFiles) {
+      const key = JSON.stringify([
+        repository.id,
+        repository.name,
+        repository.defaultBranch,
+        repository.pushedAt ?? scanId,
+        path
+      ]);
+      const blobSha = checks.get(key);
+      if (blobSha === undefined || (blobSha !== null && !existsSync(join(state, 'blobs', blobSha)))) {
+        queue.push({ repository, path, key });
+      } else {
+        retained.push(JSON.stringify([key, blobSha]));
+        if (blobSha !== null) {
+          sources.push({ repositoryId: repository.id, repository: repository.name, path, blobSha });
+        }
+      }
+    }
+  }
+  writeState(journal, retained.length ? `${retained.join('\n')}\n` : '');
+
+  let next = 0;
+  let remaining = queue.length;
+  let failed = false;
+  async function worker(): Promise<void> {
+    while (!failed && Date.now() < deadline) {
+      const check = queue[next++];
+      if (!check) {
+        return;
+      }
+      const { repository, path, key } = check;
+      try {
+        const content = await request(repository, path);
+        const blobSha = content?.length ? gitBlobSha(content) : null;
+        if (blobSha !== null && content) {
+          writeState(join(state, 'blobs', blobSha), content);
+          sources.push({ repositoryId: repository.id, repository: repository.name, path, blobSha });
+        }
+        appendFileSync(journal, `${JSON.stringify([key, blobSha])}\n`);
+        remaining--;
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  }
+  const results = await Promise.allSettled(Array.from({ length: concurrency }, worker));
+  for (const result of results) {
+    if (result.status === 'rejected') {
+      throw result.reason;
+    }
+  }
+  sources.sort((a, b) => a.repositoryId - b.repositoryId || a.path.localeCompare(b.path, 'en'));
+  return { sources, remaining };
 }

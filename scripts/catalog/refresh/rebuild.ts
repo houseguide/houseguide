@@ -5,7 +5,8 @@ import { renderStructureGuide } from '../structure.ts';
 import type { Findings } from './distill.ts';
 import type { ActiveSource } from './fetch.ts';
 
-export function rebuildGuides(sources: ActiveSource[], findings: Findings[]) {
+// Attaches every finding to the repositories whose files contain its content.
+export function collectEvidence(sources: ActiveSource[], findings: Findings[]) {
   const active = new Map<string, { repository: string; path: string }[]>();
   for (const { sha256, repository, path } of sources) {
     const references = active.get(sha256);
@@ -38,13 +39,20 @@ export function rebuildGuides(sources: ActiveSource[], findings: Findings[]) {
       a.scope.localeCompare(b.scope, 'en') ||
       a.exceptions.join('\n').localeCompare(b.exceptions.join('\n'), 'en')
   );
-  const topics = new Set(
-    structure.flatMap((observation) => (observation.kind === 'heading' ? [observation.topic] : []))
+  return { candidates, structure };
+}
+
+export function hasAllTopics(structure: StructureObservation[]): boolean {
+  return (
+    new Set(structure.flatMap((observation) => (observation.kind === 'heading' ? [observation.topic] : []))).size === 6
   );
-  if (candidates.length === 0 || topics.size !== 6) {
+}
+
+export function rebuildGuides(sources: ActiveSource[], findings: Findings[]) {
+  const { candidates, structure } = collectEvidence(sources, findings);
+  if (candidates.length === 0 || !hasAllTopics(structure)) {
     throw new Error('Refreshed guides require reusable rules and evidence for all six structure topics.');
   }
-
   return {
     instructions: renderInstructionCatalog(candidates),
     structure: renderStructureGuide(structure),

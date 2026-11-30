@@ -12,12 +12,20 @@ export interface Repository {
   name: string;
   defaultBranch: string;
   stars: number;
+  pushedAt?: string;
 }
 
 interface SearchResult {
   total_count: number;
   incomplete_results: boolean;
-  items: { id: number; full_name: string; default_branch: string; stargazers_count: number; private: boolean }[];
+  items: {
+    id: number;
+    full_name: string;
+    default_branch: string;
+    stargazers_count: number;
+    private: boolean;
+    pushed_at?: string | null;
+  }[];
 }
 
 interface Window {
@@ -100,7 +108,8 @@ export async function discoverRepositories(
             id: item.id,
             name: item.full_name,
             defaultBranch: item.default_branch,
-            stars: item.stargazers_count
+            stars: item.stargazers_count,
+            pushedAt: item.pushed_at ?? undefined
           });
         }
       }

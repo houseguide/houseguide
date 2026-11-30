@@ -1,6 +1,6 @@
 import type { StructureObservation, StructureTopic } from './records.ts';
 
-const sections: { topic: StructureTopic; title: string; guidance: string }[] = [
+export const sections: { topic: StructureTopic; title: string; guidance: string }[] = [
   {
     topic: 'scope-and-precedence',
     title: 'Scope and precedence',
@@ -39,6 +39,29 @@ const sections: { topic: StructureTopic; title: string; guidance: string }[] = [
   }
 ];
 
+export const defaultIntroduction =
+  'Choose headings that fit the repository and group related guidance. A small project can combine setup with verification. A workspace with several toolchains can keep shared requirements at the root and place package specifics near the affected code.';
+export const defaultPointerGuidance =
+  'Keep shared guidance in a canonical file. A companion file can point to it when the relevant agent supports that reference format.';
+
+export function renderStructure(
+  introduction: string,
+  guidance: Partial<Record<StructureTopic, string>>,
+  pointerGuidance?: string
+): string {
+  const lines = ['# Instruction file structure', '', introduction];
+  for (const { topic, title } of sections) {
+    const text = guidance[topic];
+    if (text) {
+      lines.push('', `## ${title}`, '', text);
+    }
+  }
+  if (pointerGuidance) {
+    lines.push('', pointerGuidance);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
 export function renderStructureGuide(observations: StructureObservation[]): string {
   const topics = new Set<StructureTopic>();
   let hasPointer = false;
@@ -49,22 +72,8 @@ export function renderStructureGuide(observations: StructureObservation[]): stri
       hasPointer = true;
     }
   }
-
-  const lines = [
-    '# Instruction file structure',
-    '',
-    'Choose headings that fit the repository and group related guidance. A small project can combine setup with verification. A workspace with several toolchains can keep shared requirements at the root and place package specifics near the affected code.'
-  ];
-  for (const { topic, title, guidance } of sections) {
-    if (topics.has(topic)) {
-      lines.push('', `## ${title}`, '', guidance);
-    }
-  }
-  if (hasPointer) {
-    lines.push(
-      '',
-      'Keep shared guidance in a canonical file. A companion file can point to it when the relevant agent supports that reference format.'
-    );
-  }
-  return `${lines.join('\n')}\n`;
+  const guidance = Object.fromEntries(
+    sections.filter(({ topic }) => topics.has(topic)).map(({ topic, guidance }) => [topic, guidance])
+  );
+  return renderStructure(defaultIntroduction, guidance, hasPointer ? defaultPointerGuidance : undefined);
 }

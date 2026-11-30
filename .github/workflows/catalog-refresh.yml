@@ -9,6 +9,14 @@ on:
         description: Minimum repository stars
         type: number
         default: 1000
+      raw-run:
+        description: Continue from the files collected by this run ID
+        type: string
+        default: ""
+      collection-run:
+        description: Resume source collection from this run ID
+        type: string
+        default: ""
 
 permissions: {}
 
@@ -16,11 +24,159 @@ concurrency:
   group: catalog-refresh
   cancel-in-progress: false
 
+# Stages pass their results as artifacts: collect (raw files) -> draft (distilled findings and
+# uncurated guides) -> curate (final guides) -> propose-update (review PR).
+# Collection and distillation save progress before dispatching a continuation.
+env:
+  CATALOG_CUTOFF: ${{ github.event_name == 'schedule' && 1000 || inputs.cutoff }}
+  RAW_RUN: ${{ inputs.raw-run || github.run_id }}
+  COLLECTION_RUN: ${{ inputs.collection-run }}
+
 jobs:
-  refresh:
-    if: github.ref == 'refs/heads/main'
+  collect:
+    if: github.ref == 'refs/heads/main' && !inputs.raw-run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      actions: write
+      contents: read
+    outputs:
+      complete: ${{ steps.collect.outputs.complete }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+          no-cache: true
+
+      - name: Restore collection checkpoint
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bun scripts/catalog/refresh/restore.ts out/catalog-refresh/raw catalog-collection "$COLLECTION_RUN"
+
+      - name: Collect instruction files
+        id: collect
+        timeout-minutes: 110
+        env:
+          CATALOG_GITHUB_TOKEN: ${{ secrets.CATALOG_GITHUB_TOKEN || github.token }}
+        run: |
+          args=(--cutoff "$CATALOG_CUTOFF" --budget-minutes 95)
+          if [[ -n "$COLLECTION_RUN" ]]; then args+=(--resume); fi
+          bun scripts/catalog/refresh/collect.ts "${args[@]}"
+          echo "complete=$(jq -r .complete out/catalog-refresh/raw/collection-status.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Save collection checkpoint
+        if: ${{ !cancelled() && (steps.collect.outcome == 'success' || steps.collect.outcome == 'failure') }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: catalog-collection-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            out/catalog-refresh/raw/repositories.json
+            out/catalog-refresh/raw/checks.jsonl
+            out/catalog-refresh/raw/blobs/
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Upload collected files
+        if: steps.collect.outputs.complete == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: catalog-raw-${{ github.run_id }}
+          path: |
+            out/catalog-refresh/raw/inventory.json
+            out/catalog-refresh/raw/blobs/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Continue collection in a new run
+        if: steps.collect.outputs.complete == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run catalog-refresh.yml --repo "$GITHUB_REPOSITORY" --ref main -f cutoff="$CATALOG_CUTOFF" -f collection-run="$GITHUB_RUN_ID"
+
+  draft:
+    needs: collect
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      ((needs.collect.result == 'success' && needs.collect.outputs.complete == 'true') ||
+      (needs.collect.result == 'skipped' && inputs.raw-run))
     runs-on: ubuntu-24.04
     timeout-minutes: 355
+    permissions:
+      actions: write
+      contents: read
+      copilot-requests: write
+    outputs:
+      complete: ${{ steps.draft.outputs.complete }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+          no-cache: true
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Install Copilot CLI
+        run: npm install --global @github/copilot@1.0.114
+
+      - name: Download collected files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: catalog-raw-${{ env.RAW_RUN }}
+          path: out/catalog-refresh/work
+          run-id: ${{ env.RAW_RUN }}
+          github-token: ${{ github.token }}
+
+      - name: Restore distillation cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bun scripts/catalog/refresh/restore.ts out/catalog-refresh/work/distilled
+
+      - name: Distill
+        id: draft
+        timeout-minutes: 330
+        env:
+          CATALOG_INFERENCE_PROVIDER: ${{ vars.CATALOG_INFERENCE_PROVIDER || 'copilot' }}
+          CATALOG_INFERENCE_MODEL: ${{ vars.CATALOG_INFERENCE_MODEL || 'auto' }}
+          CATALOG_INFERENCE_TOKEN: ${{ secrets.CATALOG_INFERENCE_TOKEN || github.token }}
+        run: |
+          bun scripts/catalog/refresh/draft.ts --work out/catalog-refresh/work --out out/catalog-refresh/draft --budget-minutes 290
+          echo "complete=$(jq -r .complete out/catalog-refresh/draft/status.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Save distillation cache
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: catalog-state-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/catalog-refresh/work/distilled/
+          retention-days: 90
+          if-no-files-found: ignore
+
+      - name: Upload draft
+        if: steps.draft.outputs.complete == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: catalog-draft-${{ github.run_id }}
+          path: out/catalog-refresh/draft/
+          if-no-files-found: error
+
+      - name: Continue in a new run
+        if: steps.draft.outputs.complete == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run catalog-refresh.yml --repo "$GITHUB_REPOSITORY" --ref main -f cutoff="$CATALOG_CUTOFF" -f raw-run="$RAW_RUN"
+
+  curate:
+    needs: draft
+    if: needs.draft.outputs.complete == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
     permissions:
       actions: read
       contents: read
@@ -37,44 +193,40 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
-
       - name: Install Copilot CLI
         run: npm install --global @github/copilot@1.0.114
 
-      - name: Restore catalog state
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bun scripts/catalog/refresh/restore.ts out/catalog-refresh/state
+      - name: Download collected files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: catalog-raw-${{ env.RAW_RUN }}
+          path: out/catalog-refresh/raw
+          run-id: ${{ env.RAW_RUN }}
+          github-token: ${{ github.token }}
 
-      - name: Refresh catalog
-        timeout-minutes: 330
+      - name: Download draft
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: catalog-draft-${{ github.run_id }}
+          path: out/catalog-refresh/draft
+
+      - name: Curate
         env:
-          CATALOG_CUTOFF: ${{ github.event_name == 'schedule' && 1000 || inputs.cutoff }}
-          CATALOG_GITHUB_TOKEN: ${{ secrets.CATALOG_GITHUB_TOKEN || github.token }}
           CATALOG_INFERENCE_PROVIDER: ${{ vars.CATALOG_INFERENCE_PROVIDER || 'copilot' }}
           CATALOG_INFERENCE_MODEL: ${{ vars.CATALOG_INFERENCE_MODEL || 'auto' }}
           CATALOG_INFERENCE_TOKEN: ${{ secrets.CATALOG_INFERENCE_TOKEN || github.token }}
-        run: bun scripts/catalog/refresh/run.ts --cutoff "$CATALOG_CUTOFF"
-
-      - name: Save catalog state
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: catalog-state-${{ github.run_id }}-${{ github.run_attempt }}
-          path: out/catalog-refresh/state/
-          retention-days: 90
-          if-no-files-found: ignore
+        run: bun scripts/catalog/refresh/curate.ts --draft out/catalog-refresh/draft --raw out/catalog-refresh/raw --out out/catalog-refresh/guides
 
       - name: Upload validated guides
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: catalog-guides-${{ github.run_id }}
-          path: out/catalog-refresh/guides/*.md
+          path: out/catalog-refresh/guides/
           if-no-files-found: error
           overwrite: true
 
   propose-update:
-    needs: refresh
+    needs: curate
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
